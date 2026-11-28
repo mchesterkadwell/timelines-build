@@ -1,0 +1,115 @@
+# Builds an UNSIGNED macOS .dmg of sreegjl/timelines at a tag or commit you choose.
+# Run it by hand from the Actions tab. Use a PUBLIC repo so standard runners are free.
+name: Build macOS app
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag or full commit SHA of sreegjl/timelines to build"
+        required: true
+        default: "v0.9.0-alpha.1"
+      universal:
+        description: "Universal build (Apple Silicon + Intel). Leave unticked for arm64 only"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Check out upstream source
+        uses: actions/checkout@v4
+        with:
+          repository: sreegjl/timelines
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Record and verify what is being built
+        shell: bash
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          echo "Commit: $HEAD_SHA" | tee build-info.txt
+          git log -1 --format='Date: %ad%nSubject: %s' | tee -a build-info.txt
+          if [[ "$REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            test "$(echo "$REF" | tr 'A-F' 'a-f')" = "$HEAD_SHA" || { echo "Checked-out commit does not match requested SHA"; exit 1; }
+            echo "Requested SHA matches checked-out commit."
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies (exact lockfile versions)
+        run: npm ci
+
+      - name: Run the project's tests
+        run: npm test
+
+      - name: Dependency audit (report only)
+        run: npm audit --audit-level=high | tee npm-audit.txt || true
+
+      - name: Build the web bundle
+        run: npm run build
+
+      - name: Package the macOS app (unsigned)
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          UNIVERSAL: ${{ inputs.universal }}
+        run: |
+          set -euo pipefail
+          if [ "$UNIVERSAL" = "true" ]; then
+            npx --no-install electron-builder --mac dmg --universal --publish never
+          else
+            npx --no-install electron-builder --mac dmg --arm64 --publish never
+          fi
+
+      - name: Verify architecture, rename, checksum
+        shell: bash
+        env:
+          UNIVERSAL: ${{ inputs.universal }}
+        run: |
+          set -euo pipefail
+          APP="$(find release -type d -name 'Timelines.app' -print -quit)"
+          test -n "$APP"
+          INFO="$(file "$APP/Contents/MacOS/Timelines")"
+          echo "$INFO"
+          echo "$INFO" | grep -q 'arm64'
+          if [ "$UNIVERSAL" = "true" ]; then
+            echo "$INFO" | grep -q 'x86_64'
+            ARCH="universal"
+          else
+            if echo "$INFO" | grep -q 'x86_64'; then echo "Unexpected x86_64 code in arm64 build"; exit 1; fi
+            ARCH="arm64"
+          fi
+
+          shopt -s nullglob
+          DMGS=(release/*.dmg)
+          test "${#DMGS[@]}" -eq 1
+          VERSION="$(node -p "require('./package.json').version")"
+          NAME="Timelines-${VERSION}-macOS-${ARCH}.dmg"
+          mv "${DMGS[0]}" "release/${NAME}"
+
+          cd release
+          shasum -a 256 "${NAME}" | tee SHA256SUMS.txt
+          cp ../build-info.txt ../npm-audit.txt . 2>/dev/null || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Timelines-macOS
+          path: |
+            release/Timelines-*-macOS-*.dmg
+            release/SHA256SUMS.txt
+            release/build-info.txt
+            release/npm-audit.txt
+          if-no-files-found: error
+          retention-days: 14
